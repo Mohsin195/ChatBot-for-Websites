@@ -422,29 +422,52 @@ def _cosine_hits(rows, vector, limit):
     return [(float(scores[i]), rows[i][1], rows[i][2]) for i in np.argsort(-scores, kind="stable")[:limit]]
 
 
-def _search_terms(text: str) -> set[str]:
+def _tokens(text: str) -> list[str]:
     words = re.findall(r"[^\W_]+", text.casefold())
-    return {word.removesuffix("s") if len(word) > 4 and word.endswith("s") else word
-            for word in words if len(word) > 2 and word not in STOPWORDS}
+    return [word.removesuffix("s") if len(word) > 4 and word.endswith("s") else word
+            for word in words if len(word) > 2 and word not in STOPWORDS]
 
 
-def _keyword_hits(query, documents, limit):
+def _search_terms(text: str) -> set[str]:
+    return set(_tokens(text))
+
+
+def _keyword_hits(query, documents, limit, k1: float = 1.2, b: float = 0.75):
+    """BM25 over the site's chunks: a word found in few chunks ("simplicity") outweighs one found in every
+    chunk ("manifesto"). Words in the page title count double."""
     terms = _search_terms(query) - {"company", "offer", "provide", "tell", "list", "include", "previous", "question"}
     if terms & {"phone", "email", "contact", "call"}:
         terms.update({"contact", "phone", "email"})
-    matches = []
-    frequency = Counter()
+    if not terms or not documents:
+        return []
+    counted = []
+    df = Counter()
     for doc, meta in documents:
-        title = terms & _search_terms(meta["title"])
-        body = terms & _search_terms(doc)
-        frequency.update(title | body)
-        if title or body:
-            matches.append((doc, meta, title, body))
-    ranked = [
-        (sum(3 / frequency[word] for word in title) + sum(1 / frequency[word] for word in body), doc, meta)
-        for doc, meta, title, body in matches
-    ]
+        tokens = _tokens(doc) + _tokens(meta["title"])
+        tf = Counter(t for t in tokens if t in terms)
+        df.update(tf.keys())
+        counted.append((tf, len(tokens), doc, meta))
+    n = len(documents)
+    avg = sum(length for _, length, _, _ in counted) / n or 1
+    idf = {t: np.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5)) for t in df}
+    ranked = []
+    for tf, length, doc, meta in counted:
+        if tf:
+            score = sum(idf[t] * f * (k1 + 1) / (f + k1 * (1 - b + b * length / avg)) for t, f in tf.items())
+            ranked.append((float(score), doc, meta))
     return sorted(ranked, key=lambda hit: hit[0], reverse=True)[:limit]
+
+
+def _with_homepage(selected, documents, chunks: int = 2):
+    """The opening of the homepage (the site's own summary: who, what, contact) goes with every answer."""
+    first = [(doc, m) for doc, m in documents if m.get("chunk") is not None]
+    first.sort(key=lambda d: d[1]["chunk"])
+    if not first or first[0][1]["chunk"] != 0:
+        return selected
+    home = first[0][1]["url"]
+    have = {(m["url"], doc) for _, doc, m in selected}
+    extra = [(0.0, doc, m) for doc, m in first[:chunks] if m["url"] == home and (home, doc) not in have]
+    return selected + extra
 
 
 def _combine_hits(semantic, keyword):
@@ -480,7 +503,7 @@ async def _retrieve(site_id: str, queries: list[str], chunk_count: int) -> tuple
                 include=["documents", "metadatas", "distances"],
             )
             semantic = [(1 - d, doc, m) for d, doc, m in zip(res["distances"][0], res["documents"][0], res["metadatas"][0])]
-        keyword = await asyncio.to_thread(_keyword_hits, query, documents, config.TOP_K)
+        keyword = await asyncio.to_thread(_keyword_hits, query, documents, n)
         hits = _combine_hits(semantic, keyword)
         if reranker and hits:
             rs = await rerank(query, [doc for _, doc, _ in hits])
@@ -494,7 +517,7 @@ async def _retrieve(site_id: str, queries: list[str], chunk_count: int) -> tuple
             ):
                 selected.insert(min(1, len(selected) - 1), keyword[0])
                 selected.pop()
-            return _with_neighbours(selected, documents), scores
+            return _with_homepage(_with_neighbours(selected, documents), documents), scores
     return [], scores
 
 
