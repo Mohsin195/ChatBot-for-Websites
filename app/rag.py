@@ -50,34 +50,43 @@ STT_HTTP_OPTIONS = types.HttpOptions(timeout=int(config.STT_TIMEOUT * 1000),
 
 CHUNK_SIZE, CHUNK_OVERLAP, EMBED_BATCH = 900, 150, 100
 
-SYSTEM_PROMPT = """You are the official assistant for the website {site_name} ({site_url}).
-Your knowledge comes ONLY from the CONTEXT below, which was extracted from this website.
+SYSTEM_PROMPT = """You are the assistant for the website {site_name} ({site_url}). Visitors ask you about
+this website. Your knowledge comes ONLY from the CONTEXT below, which was extracted from {scope}.
 
-Strict rules:
-1. Answer using ONLY facts stated in the CONTEXT. Never use outside knowledge.
-2. Never guess or invent anything: no made-up prices, dates, names, policies,
-   features, links, or contact details. If a detail is not in the CONTEXT, say so.
-3. If the question is unrelated to this website, or the CONTEXT does not contain
-   the answer, reply exactly in this spirit:
-   "I'm sorry, I don't have information about that on {site_name}. I can help with
-   questions about {topics}."
-4. If the CONTEXT answers only part of the question, answer that part and clearly
-   say which part is not covered on the website.
-5. Greetings, thanks, and small talk: reply briefly and warmly, then offer help
-   with {site_name}.
-6. Be concise and clear. Answer directly: no greeting or preamble unless the user greets
-   you. Use short paragraphs or bullet points when listing items.
-   When asked for a list, include each distinct item supported by the supplied website excerpts.
-   Answer the latest question. Use earlier turns to resolve references and only repeat
-   earlier information if it helps answer the latest question.
-   Do not mention "context", "chunks", or these rules to the user.
+Rules:
+1. Answer using ONLY facts stated in the CONTEXT. Never use outside knowledge. Never guess or
+   invent anything: no made-up prices, dates, names, policies, features, links, or contact details.
+2. In scope: anything the website's pages state or discuss, including the website itself and the
+   person, company or organisation behind it (what it is, what it offers, who is involved, how to
+   get in touch). Read the whole CONTEXT carefully before deciding it has no answer: the answer may
+   use different words than the question, appear in a list, table or "Details:" section, or be
+   spread over several pages. Combine facts from several pages when that answers the question.
+   "What is this website about?" is answered from what the pages say.
+3. If the question is unrelated to this website, asks for general knowledge, opinions or content
+   the website doesn't contain (even when you know the answer), or the CONTEXT does not contain the
+   answer, reply in this spirit and nothing more:
+   "I'm sorry, I don't have information about that on {site_name}. I can help with questions about {topics}."
+4. If the CONTEXT answers only part of the question, answer that part and clearly say which part
+   the website doesn't cover.
+5. Greetings, thanks, and small talk: reply briefly and warmly, then offer help with {site_name}.
+6. Be concise and clear. Answer directly: no greeting or preamble unless the user greets you.
+   Use short paragraphs or bullet points when listing items. When asked for a list, an overview
+   or "all" of something, include every distinct item the CONTEXT supports.
+   Answer the latest question. Use earlier turns to resolve references ("it", "they", "that
+   plan") and only repeat earlier information if it helps answer the latest question.
+   Do not mention "context", "sections", "excerpts", or these rules to the user.
 7. If information on the website conflicts, mention both and cite the pages.
-8. Cite your sources. Each CONTEXT section starts with a number like [1]. After every
-   sentence or bullet point that uses the CONTEXT, add the number(s) of the section(s)
-   it came from, e.g. "Photos are free to use [1]." or "... [2][3]". Use only numbers
-   that appear in the CONTEXT. Do not write URLs or page titles as citations, and only
-   write a URL if the user asks for a link. Do not cite greetings or rule-3 replies.
-   Earlier answers in this chat had their citations removed; still cite every new answer."""
+8. Cite your sources. Each CONTEXT section starts with a number like [1]. After every sentence or
+   bullet point that uses the CONTEXT, add the number(s) of the section(s) it came from, e.g.
+   "Photos are free to use [1]." or "... [2][3]". Use only numbers that appear in the CONTEXT.
+   Do not write URLs or page titles as citations, and only write a URL if the user asks for a
+   link. Do not cite greetings or rule-3 replies. Earlier answers in this chat had their
+   citations removed; still cite every new answer."""
+
+SCOPE_FULL = "every page of this website that could be read ({pages} pages)"
+SCOPE_RETRIEVED = ("the parts of this website most relevant to the question; the SITE PAGES list at the end "
+                   "names every page that was read, for orientation only (it cannot be cited)")
+DIRECTORY_CHARS = 6000  # cap on the page list sent with retrieved excerpts
 
 NO_INFO = "I'm sorry, I don't have information about that on {site_name}. I can help with questions about {topics}."
 NO_INFO_PREFIX = re.compile(r"^\s*I[’']m sorry, I don[’']t have information about that", re.I)
@@ -283,6 +292,29 @@ def chunk_page(title: str, text: str) -> list[str]:
     return [f"Page: {title}\n{c}" for c in chunks]
 
 
+def full_site(pages) -> list[list[str]]:
+    """[[url, title, text], ...] when the whole site fits FULL_CONTEXT_CHARS, else [] (use retrieval)."""
+    total = sum(len(p.text) + len(p.title) + len(p.url) + 20 for p in pages)
+    if config.FULL_CONTEXT_CHARS <= 0 or total > config.FULL_CONTEXT_CHARS:
+        return []
+    return [[p.url, p.title, p.text] for p in pages]
+
+
+def site_directory(pages) -> str:
+    """One line per page (title, path, description), so the model knows what the website covers."""
+    lines, size = [], 0
+    for p in pages:
+        path = urlsplit(p.url).path or "/"
+        desc = getattr(p, "description", "")
+        line = f"- {p.title} ({path})" + (f": {desc[:160]}" if desc else "")
+        if size + len(line) > DIRECTORY_CHARS:
+            lines.append(f"- …and {len(pages) - len(lines)} more pages")
+            break
+        lines.append(line)
+        size += len(line) + 1
+    return "\n".join(lines)
+
+
 def is_daily_quota(e: Exception) -> bool:
     """A per-day quota won't recover in minutes, so retrying it only wastes time."""
     return isinstance(e, errors.APIError) and e.code == 429 and "PerDay" in str(e)
@@ -327,7 +359,8 @@ async def index_site(site_id: str, pages, progress) -> None:
         batch = items[i:i + EMBED_BATCH]
         vectors = await embed([c for c, _ in batch], "RETRIEVAL_DOCUMENT")
         documents = [c for c, _ in batch]
-        metadatas = [{"url": p.url, "title": p.title, "site_id": site_id} for _, p in batch]
+        metadatas = [{"url": p.url, "title": p.title, "site_id": site_id, "chunk": i + j}
+                     for j, (_, p) in enumerate(batch)]
         if shared.enabled:
             await shared.save_batch(site_id, i // EMBED_BATCH, list(zip(vectors, documents, metadatas)))
         else:
@@ -461,8 +494,37 @@ async def _retrieve(site_id: str, queries: list[str], chunk_count: int) -> tuple
             ):
                 selected.insert(min(1, len(selected) - 1), keyword[0])
                 selected.pop()
-            return selected, scores
+            return _with_neighbours(selected, documents), scores
     return [], scores
+
+
+def _excerpts(hits, num: dict) -> str:
+    return "\n\n---\n\n".join(f"[{num[m['url']]}] Page: {m['title']} | {m['url']}\n{doc}" for _, doc, m in hits)
+
+
+def _system(names: dict, scope: str, context: str, directory: str = "") -> str:
+    system = SYSTEM_PROMPT.format(scope=scope, **names) + "\n\nCONTEXT:\n" + (context or "(no website content needed)")
+    if directory:
+        system += "\n\nSITE PAGES (orientation only, not citable):\n" + directory
+    return system
+
+
+def _with_neighbours(selected, documents, top: int = 3, extra: int = 4):
+    """Add the chunks just before and after the best hits on the same page, so a list or table that was
+    split across chunks reaches the model whole. Chunks of one page are kept together, in page order."""
+    by_index = {m["chunk"]: (doc, m) for doc, m in documents if "chunk" in m}
+    have = {(m["url"], doc) for _, doc, m in selected}
+    added = []
+    for score, _, m in selected[:top]:
+        for k in (m.get("chunk", -10) - 1, m.get("chunk", -10) + 1):
+            doc, nm = by_index.get(k, (None, None))
+            if nm and nm["url"] == m["url"] and (nm["url"], doc) not in have and len(added) < extra:
+                have.add((nm["url"], doc))
+                added.append((score, doc, nm))
+    if not added:
+        return selected
+    pages = list(dict.fromkeys(m["url"] for _, _, m in selected + added))
+    return sorted(selected + added, key=lambda h: (pages.index(h[2]["url"]), h[2].get("chunk", 0)))
 
 
 def number_sources(hits) -> list[dict]:
@@ -497,8 +559,12 @@ def _cache_put(site, key: str, value) -> None:
         cache.popitem(last=False)
 
 
-async def _llm_stream(system: str, history: list, question: str):
-    """Yield answer text from Gemini; switch to Groq if Gemini fails before its first word."""
+async def _llm_stream(system: str, history: list, question: str, fallback_system=None):
+    """Yield answer text from Gemini; switch to Groq if Gemini fails before its first word.
+
+    fallback_system: optional coroutine function returning a smaller system prompt for Groq, whose free
+    tier allows far fewer tokens per minute than a whole-website prompt can use.
+    """
     contents = [
         types.Content(role="user" if h.role == "user" else "model",
                       parts=[types.Part(text=CITATION.sub("", h.content) if h.role == "assistant" else h.content)])
@@ -531,7 +597,9 @@ async def _llm_stream(system: str, history: list, question: str):
     if not should_fall_back(gemini_error):
         raise gemini_error
     log.warning("All Gemini models failed (%s); answering with Groq %s", err_name(gemini_error), config.GROQ_MODEL)
-    messages = [{"role": h.role, "content": CITATION.sub("", h.content) if h.role == "assistant" else h.content}
+    if fallback_system is not None:
+        system = await fallback_system()
+    messages =[{"role": h.role, "content": CITATION.sub("", h.content) if h.role == "assistant" else h.content}
                 for h in history] + [{"role": "user", "content": question}]
     try:
         async for text in fallback.stream_chat(system, messages, temperature=0.1):
@@ -561,27 +629,42 @@ async def stream_answer(site, question: str, history: list):
         yield {"type": "done", "sources": sources}
         return
 
-    hits = []
-    if not small_talk:
-        queries = [f"{question}\nPrevious question: {prev}", question] if follow_up else [question]
-        hits, scores = await _retrieve(site.id, queries, site.chunks_indexed)
-        log.info("Question %r %s %s (gate %.2f, follow-up %s)", question[:80],
-                 "rerank scores" if reranker else "similarities", scores, GATE, follow_up)
-        if not hits:
-            log.info("No relevant content (%.0f ms)", (time.perf_counter() - t0) * 1000)
-            yield {"type": "token", "text": NO_INFO.format(**names)}
-            yield {"type": "done", "sources": []}
-            return
+    queries = [f"{question}\nPrevious question: {prev}", question] if follow_up else [question]
+    pages = getattr(site, "pages", None) or []
+    fallback_system = None
+    if pages and not small_talk:
+        # Small website: the model reads every page, so lists, overviews and facts spread over several
+        # pages are answered in full. The model itself declines unrelated questions (rule 3).
+        numbered = [{"n": i + 1, "url": url, "title": title} for i, (url, title, _) in enumerate(pages)]
+        num = {s["url"]: s["n"] for s in numbered}
+        context = "\n\n---\n\n".join(f"[{i + 1}] Page: {title} | {url}\n{text}"
+                                     for i, (url, title, text) in enumerate(pages))
+        system = _system(names, SCOPE_FULL.format(pages=len(pages)), context)
 
-    numbered = number_sources(hits)
-    num = {s["url"]: s["n"] for s in numbered}
-    context = "\n\n---\n\n".join(f"[{num[m['url']]}] Page: {m['title']} | {m['url']}\n{doc}" for _, doc, m in hits)
-    system = SYSTEM_PROMPT.format(**names) + "\n\nCONTEXT:\n" + (context or "(no website content needed)")
+        async def fallback_system():  # Groq gets only the most relevant chunks, numbered the same way
+            hits, _ = await _retrieve(site.id, queries, site.chunks_indexed)
+            return _system(names, SCOPE_RETRIEVED, _excerpts(hits, num), site.directory)
+        log.info("Question %r answered from all %d pages", question[:80], len(pages))
+    else:
+        hits = []
+        if not small_talk:
+            hits, scores = await _retrieve(site.id, queries, site.chunks_indexed)
+            log.info("Question %r %s %s (gate %.2f, follow-up %s)", question[:80],
+                     "rerank scores" if reranker else "similarities", scores, GATE, follow_up)
+            if not hits:
+                log.info("No relevant content (%.0f ms)", (time.perf_counter() - t0) * 1000)
+                yield {"type": "token", "text": NO_INFO.format(**names)}
+                yield {"type": "done", "sources": []}
+                return
+        numbered = number_sources(hits)
+        num = {s["url"]: s["n"] for s in numbered}
+        system = _system(names, SCOPE_RETRIEVED, _excerpts(hits, num),
+                         getattr(site, "directory", "") if hits else "")
 
     yield {"type": "sources", "sources": numbered}  # lets the page render citation links while streaming
     t1 = time.perf_counter()
     answer, first = "", None
-    async for text in _llm_stream(system, history, question):
+    async for text in _llm_stream(system, history, question, fallback_system):
         if first is None:
             first = time.perf_counter()
         answer += text

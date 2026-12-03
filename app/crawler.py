@@ -3,6 +3,7 @@ import gzip
 import hashlib
 import html as htmllib
 import ipaddress
+import json
 import logging
 import re
 import sys
@@ -14,7 +15,7 @@ from urllib.robotparser import RobotFileParser
 
 import httpx
 import trafilatura
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, UnicodeDammit
 
 from . import config
 
@@ -50,6 +51,24 @@ SKIP_PATH = re.compile(
     r"cart|basket|checkout|my-account|account|feed|cdn-cgi)(/|$|\.)",
     re.I,
 )
+LANG_CODES = set(
+    "af am ar as az be bg bn bo br bs ca cs cy da de dk dv el en eo es et eu fa fi fil fo fr fy ga gd gl gu ha he "
+    "hi hr ht hu hy id ig is it iw ja jp jv ka kk km kn ko ku ky la lb lo lt lv mg mi mk ml mn mr ms mt my nb ne nl "
+    "nn no ny or pa pl ps pt qu ro ru rw sd si sk sl sm sn so sq sr st su sv sw ta te tg th tk tl tr tt ug uk ur uz "
+    "vi wo xh yi yo zh zu".split()
+)
+LANG_SEGMENT = re.compile(r"^([a-z]{2,3})(?:[-_][a-z]{2,4})?$")  # de, pt_br, zh-cn, zh-hant
+
+
+def lang_segment(path: str) -> str:
+    """The language code in one of the first two path segments (/de/…, /iso/fr/…), or ''."""
+    for part in [p for p in path.lower().split("/") if p][:2]:
+        m = LANG_SEGMENT.match(part)
+        if m and m.group(1) in LANG_CODES:
+            return part
+    return ""
+
+
 SKIP_QUERY = re.compile(r"(replytocom|add-to-cart|share=|action=)", re.I)
 
 
@@ -62,6 +81,56 @@ class Page:
     url: str
     title: str
     text: str
+    description: str = ""
+
+
+# JSON-LD keys that never hold facts a visitor would ask about.
+LD_SKIP = {"@context", "@id", "url", "image", "logo", "thumbnailurl", "contenturl", "embedurl", "sameas",
+           "potentialaction", "breadcrumb", "mainentityofpage", "ispartof", "inlanguage", "width", "height",
+           "encodingformat", "uploaddate", "datemodified", "itemlistelement", "primaryimageofpage", "target",
+           "query-input", "publisher", "author", "creator", "copyrightholder", "license"}
+
+
+def _ld_lines(node, prefix: str = "", out: list | None = None, depth: int = 0) -> list[str]:
+    """Flatten JSON-LD (schema.org) into readable 'Key: value' lines: addresses, phones, hours, prices…"""
+    out = [] if out is None else out
+    if depth > 5 or len(out) > 60:
+        return out
+    if isinstance(node, list):
+        for item in node:
+            _ld_lines(item, prefix, out, depth + 1)
+    elif isinstance(node, dict):
+        if "@graph" in node:
+            return _ld_lines(node["@graph"], prefix, out, depth + 1)
+        kind = node.get("@type")
+        kind = ", ".join(kind) if isinstance(kind, list) else kind
+        label = prefix or (str(kind) if kind else "")
+        for key, value in node.items():
+            if key.lower() in LD_SKIP or key == "@type":
+                continue
+            name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", key).capitalize()
+            parent = label.rsplit(" ", 1)
+            if label and name.lower().startswith(parent[-1].lower()):  # "Address" + "Address locality"
+                label_for_child = f"{parent[0]} {name}" if len(parent) > 1 else name
+            else:
+                label_for_child = f"{label} {name}".strip() if label else name
+            _ld_lines(value, label_for_child, out, depth + 1)
+    elif isinstance(node, (str, int, float)) and not isinstance(node, bool):
+        value = htmllib.unescape(BeautifulSoup(str(node), "lxml").get_text(" ", strip=True)) if "<" in str(node) else str(node)
+        value = " ".join(value.split())
+        if value and not value.startswith(("http://", "https://")) and len(value) < 600:
+            out.append(f"{prefix}: {value}" if prefix else value)
+    return out
+
+
+def structured_data(soup) -> str:
+    lines = []
+    for tag in soup.find_all("script", type=lambda v: v and "ld+json" in v.lower()):
+        try:
+            lines += _ld_lines(json.loads(tag.string or tag.get_text() or "null"))
+        except (ValueError, RecursionError):
+            continue
+    return "\n".join(dict.fromkeys(lines))[:3000]
 
 
 def _bare(host: str) -> str:
@@ -109,10 +178,20 @@ def extract(html: str, url: str) -> tuple[str, str, set[str], dict]:
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     og = soup.find("meta", attrs={"property": "og:site_name"})
     icon = soup.find("link", rel=lambda v: v and "icon" in v.lower())
+    description = ""
+    for attrs in ({"name": "description"}, {"property": "og:description"}, {"name": "twitter:description"}):
+        tag = soup.find("meta", attrs=attrs)
+        description = " ".join((tag.get("content") or "").split()) if tag else ""
+        if description:
+            break
+    lang = (soup.html.get("lang") or "") if soup.html else ""
     meta = {
+        "lang": lang.strip().lower().replace("_", "-").split("-")[0],
         "site_name": (og.get("content") or "").strip() if og else "",
         "icon": urljoin(url, icon["href"]) if icon and len(icon.get("href", "")) > 6 else urljoin(url, "/favicon.ico"),
+        "description": description[:500],
     }
+    structured = structured_data(soup)  # read before <script> tags are removed below
     links = {urljoin(url, a["href"]) for a in soup.find_all("a", href=True)}
     text = trafilatura.extract(
         html, url=url, output_format="markdown", include_tables=True,
@@ -168,7 +247,28 @@ def extract(html: str, url: str) -> tuple[str, str, set[str], dict]:
                 missing.setdefault(key, value)
         if missing:
             text = "\n\n".join(filter(None, [text, "\n".join(missing.values())]))
-    return title or url, text.strip(), links, meta
+    # The page's own summary and its schema.org data (address, phone, opening hours, prices…) are often
+    # the only place small business sites state these facts in plain text.
+    normalized = " ".join(text.casefold().split())
+    if description and " ".join(description.casefold().split()) not in normalized:
+        text = f"{description}\n\n{text}"
+    if structured:
+        new = [line for line in structured.splitlines()
+               if " ".join(line.split(": ", 1)[-1].casefold().split()) not in normalized]
+        if new:
+            text = f"{text}\n\nDetails:\n" + "\n".join(new)
+    return title or url, re.sub(r"\n{3,}", "\n\n", text).strip(), links, meta
+
+
+def decode_html(r: httpx.Response) -> str:
+    """Page text in the right encoding. Without a charset in the HTTP header httpx assumes UTF-8, which turns
+    the curly quotes of older Windows-1252 pages into '�'; the page's own <meta charset> is used instead."""
+    if "charset=" in r.headers.get("content-type", "").lower():
+        return r.text
+    try:
+        return r.content.decode("utf-8")
+    except UnicodeDecodeError:
+        return UnicodeDammit(r.content, is_html=True).unicode_markup or r.text
 
 
 class Renderer:
@@ -263,7 +363,12 @@ class Crawler:
         self.attempts = 0
         self.found = 0
         self.skipped = Counter()  # reason -> count, for the crawl summary
-        self.queue: asyncio.Queue[str] = asyncio.Queue()
+        # Shallow pages first: within the page cap, /about and /pricing matter more than /blog/2019/03/tag/x.
+        self.queue: asyncio.PriorityQueue[tuple[int, int, str]] = asyncio.PriorityQueue()
+        self.order = 0
+        self.lang = ""  # homepage language; translated copies of the site are skipped
+        self.lang_segments: set[str] = set()  # language path segments seen (/de/, /fr/…)
+        self.home_segment = ""
         self.base = ""  # domain without www; set after the homepage redirect is resolved
         self.site_name = ""
         self.icon = ""
@@ -319,7 +424,12 @@ class Crawler:
         if not self.robots.can_fetch(config.USER_AGENT, key):
             return
         p = urlsplit(url)
-        self.queue.put_nowait(urlunsplit((self.scheme, self.host, p.path or "/", p.query, "")))
+        segment = lang_segment(p.path or "/")
+        if segment:
+            self.lang_segments.add(segment)
+        depth = len([part for part in (p.path or "/").split("/") if part]) + (1 if p.query else 0)
+        self.order += 1
+        self.queue.put_nowait((depth, self.order, urlunsplit((self.scheme, self.host, p.path or "/", p.query, ""))))
         self.found += 1
         self.progress.pages_found = self.found
 
@@ -383,7 +493,8 @@ class Crawler:
         key = self._key(final)
         if key:
             self.seen.add(key)  # avoid re-crawling the redirect target
-        title, text, links, meta = await asyncio.to_thread(extract, r.text, final)
+        html = decode_html(r)
+        title, text, links, meta = await asyncio.to_thread(extract, html, final)
         rendered = None
         if len(text) < JS_FALLBACK_CHARS:
             rendered = await self.renderer.render(final)
@@ -394,10 +505,14 @@ class Crawler:
                     title, text, meta = t2, x2, m2
         if key == self._key(self.progress.url) and not self.site_name:
             self.site_name, self.icon = meta["site_name"], meta["icon"]
+            self.lang = meta["lang"]
+        elif self.lang and meta["lang"] and meta["lang"] != self.lang:
+            self.skipped["other language"] += 1  # a translation: its links lead to more translations
+            return
         for link in sorted(links):
             self._enqueue(link)
         if len(text) < MIN_TEXT_CHARS:
-            blocked = BOT_CHECK.search(r.text) and (rendered is None or BOT_CHECK.search(rendered))
+            blocked = BOT_CHECK.search(html) and (rendered is None or BOT_CHECK.search(rendered))
             self.skipped["bot check" if blocked else "empty"] += 1
             return
         digest = hashlib.sha1(text.encode()).hexdigest()
@@ -407,13 +522,23 @@ class Crawler:
         if len(self.pages) >= self.max_pages:
             return
         self.hashes.add(digest)
-        self.pages.append(Page(final, title, text))
+        self.pages.append(Page(final, title, text, meta.get("description", "")))
         self.progress.pages_indexed = len(self.pages)
+
+    def _translation(self, url: str) -> bool:
+        """A copy of the site in another language: /de/…, /iso/fr/… on a site with several such folders."""
+        segment = lang_segment(urlsplit(url).path)
+        if not segment or segment == self.home_segment or len(self.lang_segments) < 3:
+            return False
+        return not self.lang or re.split(r"[-_]", segment)[0] != self.lang
 
     async def _worker(self):
         while True:
-            url = await self.queue.get()
+            _, _, url = await self.queue.get()
             try:
+                if self._translation(url):
+                    self.skipped["other language"] += 1
+                    continue
                 # Fetch budget leaves room for duplicates/empty pages without crawling forever.
                 if len(self.pages) < self.max_pages and self.attempts < self.max_pages * 2 + 50:
                     self.attempts += 1
@@ -452,6 +577,7 @@ class Crawler:
         self.base = _bare(self.host)
         root = f"{self.scheme}://{self.host}"
         self.progress.url = str(r.url)
+        self.home_segment = lang_segment(r.url.path)  # e.g. the site redirects / to /en/
 
         await self._load_robots(root)
         if not self.robots.can_fetch(config.USER_AGENT, self.progress.url):

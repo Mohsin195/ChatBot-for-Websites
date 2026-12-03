@@ -57,8 +57,12 @@ if RERANK_MODEL.lower() == "off":
 MODEL_CACHE_DIR = os.getenv("MODEL_CACHE_DIR", "/tmp/sitesense-model-cache" if ON_VERCEL else "model_cache")
 
 # Retrieval: fetch RETRIEVE_CANDIDATES chunks by meaning, rerank them, keep the best TOP_K.
-TOP_K = _int("TOP_K", 6)
-RETRIEVE_CANDIDATES = _int("RETRIEVE_CANDIDATES", 12)
+TOP_K = _int("TOP_K", 8)
+RETRIEVE_CANDIDATES = _int("RETRIEVE_CANDIDATES", 20)
+# Sites whose readable text fits in this many characters are given to the model whole (~4 characters per
+# token), so broad questions ("what services do you offer?") see every page, not just the best few chunks.
+# Larger sites use retrieval. 0 always uses retrieval.
+FULL_CONTEXT_CHARS = _int("FULL_CONTEXT_CHARS", 100000)
 # With a reranker, a question is answered only if the best chunk's reranker score reaches RERANK_THRESHOLD.
 # Without one, the cosine similarity of the best chunk must reach RELEVANCE_THRESHOLD.
 RERANK_THRESHOLD = _float("RERANK_THRESHOLD", -10.0)

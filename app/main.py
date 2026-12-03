@@ -49,6 +49,8 @@ class Site:
     chunks_total: int = 0
     topics: list[str] = field(default_factory=list)
     vocab: list[str] = field(default_factory=list)  # names visitors may say, for voice input
+    pages: list[list[str]] = field(default_factory=list)  # [url, title, text] of every page, for small sites only
+    directory: str = ""  # one line per page, sent with retrieved excerpts on larger sites
     answer_cache: OrderedDict = field(default_factory=OrderedDict)
     last_active: float = field(default_factory=time.monotonic)
     task: asyncio.Task | None = None
@@ -184,6 +186,10 @@ async def _build(s: Site, max_pages: int) -> None:
         except TimeoutError:
             log.info("Site %s topic suggestions timed out", s.id)
         s.vocab = rag.site_vocabulary(s.name, s.url, s.topics, pages)
+        s.pages = rag.full_site(pages)
+        s.directory = rag.site_directory(pages)
+        if s.pages:
+            log.info("Site %s fits in one prompt: questions will see all %d pages", s.id, len(pages))
         s.stage, s.message = "ready", f"Indexed {len(pages)} pages ({s.chunks_indexed} chunks)."
         log.info("Site %s ready: %s Crawl %.1fs, index %.1fs, topics %.1fs", s.id, s.message,
                  crawled - started, indexed - crawled, time.perf_counter() - indexed)
@@ -304,7 +310,7 @@ async def index():
 @app.post("/api/crawl")
 async def start_crawl(body: CrawlIn, request: Request):
     if config.ON_VERCEL and not shared.enabled:
-        raise HTTPException(503, "Shared storage must be configured before building chatbots on Vercel.")
+        log.warning("Upstash Redis is not configured: chatbots live only in this function instance")
     limiter.check(f"crawl:{client_ip(request)}", config.CRAWLS_PER_HOUR, 3600,
                   "You've built several chatbots in a short time. Please try again in {wait}.")
     try:
@@ -329,6 +335,10 @@ async def start_crawl(body: CrawlIn, request: Request):
         await make_room()
         sites[sid] = s
         s.task = asyncio.create_task(build(s, max_pages))
+    if config.ON_VERCEL:
+        # A serverless function is frozen once it responds, so finish the build inside this request.
+        await asyncio.shield(s.task)
+        return site_status(s)
     log.info("New crawl %s for %s (max %d pages); %d active sites", s.id, url, max_pages, len(sites))
     return {"site_id": s.id}
 
